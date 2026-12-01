@@ -19,6 +19,14 @@ const PROFIT_PCT = 1.2;
 const STOP_PCT = 2.5;
 /** 允许滑点上限（bps），1% 之外不追 */
 const MAX_SLIPPAGE_BPS = 100;
+/** 持仓超时保护：买入后超过这么多根 1 分钟 K（600 根 = 10 小时）还没等到止盈止损就强制平掉。
+ *  加它是因为横盘最磨人——钱被占着又涨不动，干耗着不赚，不如换手去等下一次回撤。 */
+const MAX_HOLD_BARS = 600;
+
+/** 全局 bar 序号，用于给持仓计时 */
+let barIndex = 0;
+/** 当前持仓的入场 bar 序号；空仓时为 null */
+let entryBar: number | null = null;
 
 const closes: number[] = [];
 
@@ -44,6 +52,7 @@ await runBars({
       const symbol = bar.symbol;
       // bar.c 是 price_scale=5 的整数，换算成人类价格方便比较
       const close = Number(bar.c) / 1e5;
+      barIndex += 1;
       closes.push(close);
       if (closes.length > LOOKBACK_BARS) closes.shift();
 
@@ -55,15 +64,20 @@ await runBars({
 
       const qty = heldQty(state, symbol);
       if (qty > 0n) {
+        // 兜底：持仓但没记入场点（例如中途重启），从当前 bar 重新开始计时
+        if (entryBar === null) entryBar = barIndex;
         const cost = heldCost(state, symbol);
         if (cost > 0n) {
           const value = state.value(symbol, qty);
           // 用整数交叉相乘比较，避免浮点误差：value/cost >= 1+PROFIT_PCT%
           const profitTarget = Number(cost) * (100 + PROFIT_PCT) / 100;
           const stopTarget = Number(cost) * (100 - STOP_PCT) / 100;
-          if (Number(value) >= profitTarget || Number(value) <= stopTarget) {
+          // 超时也走同一个卖出分支：横盘超过 MAX_HOLD_BARS 根就认了，别死等
+          const timedOut = barIndex - entryBar >= MAX_HOLD_BARS;
+          if (Number(value) >= profitTarget || Number(value) <= stopTarget || timedOut) {
             orders.push({ side: 'sell', symbol, qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
             touched.add(symbol);
+            entryBar = null;
           }
         }
       } else {
@@ -78,6 +92,7 @@ await runBars({
               max_slippage_bps: MAX_SLIPPAGE_BPS,
             });
             touched.add(symbol);
+            entryBar = barIndex;
           }
         }
       }
