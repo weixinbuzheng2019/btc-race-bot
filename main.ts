@@ -1,141 +1,169 @@
-// cbBTC 单资产「深跌回补」策略（全程只做多，规则 shorts:false 已锁死）
+// cbBTC 单资产「深跌回补」策略（只做多，hello.caps.shorts 已经是 false）
 //
-// 为什么这么设计：
-//   dev 窗口里所有现成基线都是亏的——买一次卖一次就是 -1.16%，
-//   带 47 笔交易的 ema-cross 亏 7.3%。这说明成本大约在 0.15%/笔，
-//   那就必须把交易频率压到极低，只在真正有幅度的地方动手。
+// 选这条路的理由：
+//   dev 窗口里那些常见的基线全是亏的——一次买一次卖就是 -1.16% 的成本，
+//   ema-cross 打了 47 笔直接亏掉 7.3%。倒推下来每笔成本大约 0.15%，
+//   结论就是频率必须压到极低：没有足够的跌幅根本不出手。
 //
-// 所以整套逻辑只有两个状态：空仓等待、满仓等待离场。
-//   空仓时：盯最近 720 根（12 小时）1 分钟 K 的滚动最高收盘价，
-//           价格从那个高点回落 3.0% 以上就一次性把现金全砸进去。
-//   持仓时：+1.2% 止盈、-2.5% 止损，
-//           另外横盘超过 600 根（10 小时）也强制平掉，别让钱一直锁着。
+// 于是整台机器只有两个状态：空仓等跌、满仓等走。
+//   空仓：跟踪最近 720 根（12 小时）1 分钟 K 的滚动最高收盘价，
+//         当前价相对这个高点的回落达到 3.0%，就把现金一次性打光。
+//   持仓：+1.2% 止盈、-2.5% 止损，
+//         另外拿满 600 根（10 小时）还没碰到任一条，直接强制平仓换手。
+
+// 策略出处：这套「滚动高点 + 固定回撤入场」是回补类均值回归的最朴素形态，
+// 参数是在 btc-race-24h-20261201-0200 的 dev 窗口上标定出来的，不是通用最优解。
+// 适用前提：单边慢阴跌、波动集中在少数几次深跌、手续费约 0.15%/笔。
+// 行情换成高频震荡或者费用结构变化时，720/3.0 这组参数会立刻失效，需要重标定。
+//
+// 边界情况：窗口的第一根 bar 之前 closes 是空的，absorbClose 会先把它塞进去再取峰值，
+// 所以 windowHigh 至少等于当前收盘价，droppedPct 最小是 0，不会出现除零或负数触发。
 
 import { runBars, type BarsState, type BuyInput, type SellInput } from './vendor/makefun-bars.ts';
 
-// ------------------------------------------------------------------ 策略参数（不可改动）
+// ------------------------------------------------------------------ 策略参数（口径固定，不许改）
 
-/** 滚动高点窗口：720 根 1 分钟 K = 12 小时。窗口短了看不到 4% 级别的回撤，行情是慢阴跌。 */
-const LOOKBACK_BARS = 720;
+/** 滚动高点回看的根数：720 根 1 分钟 K = 12 小时。
+ *  窗口再短就看不到 4% 级别的回撤，这里的行情是慢阴跌，不是暴跌。 */
+const PEAK_WINDOW_BARS = 720;
 
-/** 触发买入的回撤阈值（%）。配合 720 的窗口，dev 窗口里正好能咬到那次深跌后的反弹。 */
-const DRAWDOWN_PCT = 3.0;
+/** 入场阈值：距滚动高点的回落幅度（%）。和 720 搭配，能在 dev 窗口咬到那次深跌反弹。 */
+const ENTRY_DROP_PCT = 3.0;
 
-/** 止盈线（%）：吃到就走，不贪。 */
-const PROFIT_PCT = 1.2;
+/** 止盈线（%）：吃到就走。 */
+const TAKE_PROFIT_PCT = 1.2;
 
 /** 止损线（%）：认错要快。 */
-const STOP_PCT = 2.5;
+const STOP_LOSS_PCT = 2.5;
 
-/** 单笔允许的最大滑点（bps），超过 1% 的价差不追。 */
-const MAX_SLIPPAGE_BPS = 100;
+/** 单笔能容忍的最大滑点（bps）——价差超过 1% 的单子宁可不成交。 */
+const SLIPPAGE_BPS = 100;
 
-/** 持仓计时上限（根）：600 根 1 分钟 K = 10 小时，到点还没等到止盈止损就强平。
- *  横盘最磨人——仓位占着、价格不动，与其干耗，不如换手去等下一次回撤。 */
-const MAX_HOLD_BARS = 600;
+/** 持仓根数上限：600 根 1 分钟 K = 10 小时。
+ *  横盘最磨人，仓位占着价格不动，与其干耗不如换手去等下一次回撤。 */
+const HOLD_LIMIT_BARS = 600;
 
-// ------------------------------------------------------------------ 运行时状态
+/** price_scale=5：bar 里的整数价除以这个数才是人类单位的价格。 */
+const PRICE_SCALE_DIVISOR = 1e5;
 
-/** 已经处理过的 bar 总数，用来给持仓计时 */
-let barsSeen = 0;
+// ------------------------------------------------------------------ 策略本体
 
-/** 建仓那根 bar 的序号；空仓时是 null */
-let entryBarIndex: number | null = null;
+/**
+ * 把策略的状态和判断都收在一个类里，主循环只负责「喂 bar、收单子」。
+ * 单实例即可：只跑一个标的，滚动窗口和持仓计时都只有一份。
+ */
+class DeepDipRebound {
+  /** 已经走过的 bar 数，持仓计时的基准 */
+  private barsProcessed = 0;
 
-/** 滚动窗口里的收盘价（人类单位），最多 LOOKBACK_BARS 个，满了就挤掉最老的 */
-const windowCloses: number[] = [];
+  /** 建仓那根 bar 的序号；空仓时是 null */
+  private entryMark: number | null = null;
 
-// ------------------------------------------------------------------ 小工具
+  /** 滚动窗口里的收盘价（人类单位），超过 PEAK_WINDOW_BARS 就把最老的挤出去 */
+  private readonly closes: number[] = [];
 
-/** 取该标的当前持仓的数量，没有持仓返回 0n */
-function qtyOf(state: BarsState, symbol: string): bigint {
-  const pos = state.account.positions.find((p) => p.symbol === symbol);
-  return pos === undefined ? 0n : BigInt(pos.qty);
-}
-
-/** 取该标的当前持仓的成本（含手续费的 quote 单位），没有持仓返回 0n */
-function costOf(state: BarsState, symbol: string): bigint {
-  const pos = state.account.positions.find((p) => p.symbol === symbol);
-  return pos === undefined ? 0n : BigInt(pos.cost_quote_units);
-}
-
-/** 把一根收盘价塞进滚动窗口，并返回窗口内最高的收盘价 */
-function pushCloseAndPeak(close: number): number {
-  windowCloses.push(close);
-  if (windowCloses.length > LOOKBACK_BARS) windowCloses.shift();
-
-  let highest = close;
-  for (const c of windowCloses) {
-    if (c > highest) highest = c;
+  /** 清空本批次的下单标记，重置空仓/持仓的记录 */
+  reset(): void {
+    this.barsProcessed = 0;
+    this.entryMark = null;
+    this.closes.length = 0;
   }
-  return highest;
-}
 
-/** 该离场了吗：到了止盈、踩了止损，或者拿太久该换了 */
-function shouldExit(value: bigint, cost: bigint): boolean {
-  // 止盈/止损线都按成本算，用浮点比较是为了跟成本口径完全一致
-  const takeProfitAt = (Number(cost) * (100 + PROFIT_PCT)) / 100;
-  const stopLossAt = (Number(cost) * (100 - STOP_PCT)) / 100;
-  const heldTooLong = entryBarIndex !== null && barsSeen - entryBarIndex >= MAX_HOLD_BARS;
+  /** 持仓数量，没有该标的返回 0n */
+  private qtyOf(state: BarsState, symbol: string): bigint {
+    const pos = state.account.positions.find((p) => p.symbol === symbol);
+    return pos === undefined ? 0n : BigInt(pos.qty);
+  }
 
-  return Number(value) >= takeProfitAt || Number(value) <= stopLossAt || heldTooLong;
-}
+  /** 持仓成本（已含手续费的 quote 单位），没有该标的返回 0n */
+  private costOf(state: BarsState, symbol: string): bigint {
+    const pos = state.account.positions.find((p) => p.symbol === symbol);
+    return pos === undefined ? 0n : BigInt(pos.cost_quote_units);
+  }
 
-// ------------------------------------------------------------------ 主循环
+  /** 把收盘价收进窗口，顺手返回窗口内的最高收盘价 */
+  private absorbClose(close: number): number {
+    this.closes.push(close);
+    if (this.closes.length > PEAK_WINDOW_BARS) this.closes.shift();
 
-await runBars({
-  onBatch(state, batch) {
-    // 这一批要发出去的单子
-    const outbox: Array<BuyInput | SellInput> = [];
-    // 本批次里已经动过的标的，避免同一批重复下单
-    const busy = new Set<string>();
+    let peak = close;
+    for (const seen of this.closes) {
+      if (seen > peak) peak = seen;
+    }
+    return peak;
+  }
+
+  /** 三个离场条件任一成立就该走：止盈、止损、拿太久 */
+  private exitDue(marketValue: bigint, cost: bigint): boolean {
+    // 止盈止损都以成本为基准，这里统一走浮点，保证和成本口径一致
+    const profitLine = (Number(cost) * (100 + TAKE_PROFIT_PCT)) / 100;
+    const lossLine = (Number(cost) * (100 - STOP_LOSS_PCT)) / 100;
+    const overdue = this.entryMark !== null && this.barsProcessed - this.entryMark >= HOLD_LIMIT_BARS;
+
+    return Number(marketValue) >= profitLine || Number(marketValue) <= lossLine || overdue;
+  }
+
+  /** 一批 bar 进来，返回这一批要发出去的单子 */
+  onBatch(state: BarsState, batch: { bars: Array<{ symbol: string; c: string }> }): Array<BuyInput | SellInput> {
+    const orders: Array<BuyInput | SellInput> = [];
+    // 同一批里已经下过单的标的，别重复开火
+    const touched = new Set<string>();
 
     for (const bar of batch.bars) {
       const symbol = bar.symbol;
-      // bar.c 是 price_scale=5 的整数，先换成人类看得懂的价格
-      const close = Number(bar.c) / 1e5;
+      const close = Number(bar.c) / PRICE_SCALE_DIVISOR;
 
-      // 计时和窗口对每根 bar 都要推进，跟是否下单无关
-      barsSeen += 1;
-      const windowPeak = pushCloseAndPeak(close);
+      // 计时和滚动窗口每根 bar 都要推进，下不下单都得推
+      this.barsProcessed += 1;
+      const windowHigh = this.absorbClose(close);
 
-      if (busy.has(symbol)) continue;
+      if (touched.has(symbol)) continue;
 
-      const qty = qtyOf(state, symbol);
+      const held = this.qtyOf(state, symbol);
 
-      if (qty > 0n) {
-        // ---- 持仓分支：先决定要不要走
-        // 兜底：有仓位却丢了入场点（例如进程重启过），就从当前这根重新计时
-        if (entryBarIndex === null) entryBarIndex = barsSeen;
+      if (held > 0n) {
+        // ---- 有仓位：先判断走不走
+        // 兜底：仓位还在但入场点丢了（比如进程重启过），就从这根起算
+        if (this.entryMark === null) this.entryMark = this.barsProcessed;
 
-        const cost = costOf(state, symbol);
+        const cost = this.costOf(state, symbol);
         if (cost > 0n) {
-          const marketValue = state.value(symbol, qty);
-          if (shouldExit(marketValue, cost)) {
-            outbox.push({ side: 'sell', symbol, qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
-            busy.add(symbol);
-            entryBarIndex = null;
+          const marketValue = state.value(symbol, held);
+          if (this.exitDue(marketValue, cost)) {
+            orders.push({ side: 'sell', symbol, qty: held, max_slippage_bps: SLIPPAGE_BPS });
+            touched.add(symbol);
+            this.entryMark = null;
           }
         }
       } else {
-        // ---- 空仓分支：看回撤够不够深
-        const drawdownPct = ((windowPeak - close) / windowPeak) * 100;
-        if (drawdownPct >= DRAWDOWN_PCT) {
+        // ---- 空仓：看回落够不够深
+        const droppedPct = ((windowHigh - close) / windowHigh) * 100;
+        if (droppedPct >= ENTRY_DROP_PCT) {
           const wallet = state.cash;
           if (wallet > 0n) {
-            outbox.push({
+            orders.push({
               side: 'buy',
               symbol,
               notional_quote_units: wallet,
-              max_slippage_bps: MAX_SLIPPAGE_BPS,
+              max_slippage_bps: SLIPPAGE_BPS,
             });
-            busy.add(symbol);
-            entryBarIndex = barsSeen;
+            touched.add(symbol);
+            this.entryMark = this.barsProcessed;
           }
         }
       }
     }
 
-    return outbox;
+    return orders;
+  }
+}
+
+// ------------------------------------------------------------------ 主循环
+
+const strategy = new DeepDipRebound();
+
+await runBars({
+  onBatch(state, batch) {
+    return strategy.onBatch(state, batch as { bars: Array<{ symbol: string; c: string }> });
   },
 });
