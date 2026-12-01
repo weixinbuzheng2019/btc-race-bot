@@ -1,4 +1,4 @@
-﻿// 低频回撤反弹策略（单资产 cbBTC）
+// 低频回撤反弹策略（单资产 cbBTC）
 // 思路：只做多（规则 shorts:false），大部分时间空仓。
 //  - 价格从近 LOOKBACK 根的滚动高点回落 >= DRAWDOWN_PCT% 时，用全部现金买入
 //  - 持仓后：涨到 +PROFIT_PCT% 止盈，跌破 -STOP_PCT% 止损
@@ -8,9 +8,10 @@
 
 import { runBars, type BarsState, type BuyInput, type SellInput } from './vendor/makefun-bars.ts';
 
-/** 滚动窗口长度（4 小时） */
+/** 滚动窗口长度（12 小时 = 720 根 1 分钟 K） */
 const LOOKBACK_BARS = 720;
-/** 从滚动高点回落的触发阈值（百分比） */
+/** 从滚动高点回落的触发阈值（百分比）。实测：240 根窗口看不到 4% 回撤，行情是缓慢阴跌，
+ *  所以窗口拉长到 720，阈值降到 3%，才能在 dev 窗口里抓到那一次深跌后的反弹。 */
 const DRAWDOWN_PCT = 3.0;
 /** 止盈（百分比） */
 const PROFIT_PCT = 1.2;
